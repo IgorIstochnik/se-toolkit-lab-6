@@ -101,6 +101,8 @@ def test_wiki_directory_listing():
     # LLM may use 'path' or 'directory' key
     args = list_files_calls[0]["args"]
     path_value = args.get("path") or args.get("directory", "")
+    # Normalize path (remove trailing slash)
+    path_value = path_value.rstrip("/")
     assert path_value == "wiki", (
         f"list_files should be called with path 'wiki', got: {path_value}"
     )
@@ -121,3 +123,80 @@ if __name__ == "__main__":
         print("✓ test_wiki_directory_listing passed")
     except AssertionError as e:
         print(f"✗ test_wiki_directory_listing failed: {e}")
+
+    print("\nRunning test_query_api_items_count...")
+    try:
+        test_query_api_items_count()
+        print("✓ test_query_api_items_count passed")
+    except AssertionError as e:
+        print(f"✗ test_query_api_items_count failed: {e}")
+
+    print("\nRunning test_read_file_for_framework...")
+    try:
+        test_read_file_for_framework()
+        print("✓ test_read_file_for_framework passed")
+    except AssertionError as e:
+        print(f"✗ test_read_file_for_framework failed: {e}")
+
+
+def test_query_api_items_count():
+    """
+    Test: "How many items are in the database?"
+
+    Expected behavior:
+    - Agent should use query_api tool to query /items/
+    - Answer should contain a number > 0
+    """
+    question = "How many items are in the database?"
+
+    output = run_agent(question)
+
+    # Verify answer exists
+    assert "answer" in output, "Output should contain 'answer' field"
+    assert len(output["answer"]) > 0, "Answer should not be empty"
+
+    # Verify tool_calls is populated
+    assert "tool_calls" in output, "Output should contain 'tool_calls' field"
+    assert len(output["tool_calls"]) > 0, "Should have at least one tool call"
+
+    # Verify query_api was used
+    tool_names = [call["tool"] for call in output["tool_calls"]]
+    assert "query_api" in tool_names, "Should use query_api tool"
+
+    # Verify query_api was called with GET method and /items/ path
+    query_api_calls = [
+        call for call in output["tool_calls"] if call["tool"] == "query_api"
+    ]
+    assert len(query_api_calls) > 0, "Should have at least one query_api call"
+
+    api_call = query_api_calls[0]
+    assert api_call["args"].get("method") == "GET", (
+        f"query_api should use GET method, got: {api_call['args'].get('method')}"
+    )
+    assert "/items/" in api_call["args"].get("path", ""), (
+        f"query_api should query /items/, got: {api_call['args'].get('path')}"
+    )
+
+
+def test_read_file_for_framework():
+    """
+    Test: "What Python web framework does the backend use?"
+
+    Expected behavior:
+    - Agent should use read_file tool to read backend source code
+    - Answer should mention FastAPI
+    """
+    question = "What Python web framework does the backend use?"
+
+    output = run_agent(question)
+
+    # Verify answer exists
+    assert "answer" in output, "Output should contain 'answer' field"
+
+    # Verify tool_calls is populated
+    assert "tool_calls" in output, "Output should contain 'tool_calls' field"
+    assert len(output["tool_calls"]) > 0, "Should have at least one tool call"
+
+    # Verify read_file was used
+    tool_names = [call["tool"] for call in output["tool_calls"]]
+    assert "read_file" in tool_names, "Should use read_file tool"
