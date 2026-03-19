@@ -2,7 +2,7 @@
 
 ## Overview
 
-This agent implements an **agentic loop** that uses tools to navigate the project wiki and answer questions with proper source citations.
+This agent implements an **agentic loop** that uses tools to navigate the project wiki, read source code, and query the deployed backend API to answer questions with proper source citations.
 
 ---
 
@@ -41,7 +41,7 @@ This agent implements an **agentic loop** that uses tools to navigate the projec
 
 ## Tools
 
-The agent has two tools for navigating the file system:
+The agent has three tools for navigating files and querying the API:
 
 ### `read_file`
 
@@ -81,6 +81,52 @@ The agent has two tools for navigating the file system:
 
 - Same path validation as `read_file`
 - Only allows directories within project root
+
+### `query_api` (Task 3)
+
+**Purpose:** Call the deployed backend API to query data or check system behavior.
+
+**Parameters:**
+
+- `method` (string, required): HTTP method (GET, POST, PUT, DELETE)
+- `path` (string, required): API endpoint path (e.g., `/items/`, `/analytics/completion-rate`)
+- `body` (string, optional): JSON request body for POST/PUT requests
+
+**Example:**
+
+```json
+{"tool": "query_api", "args": {"method": "GET", "path": "/items/"}}
+```
+
+**Authentication:**
+
+- Uses `LMS_API_KEY` from environment variables or `.env.docker.secret`
+- Sends `Authorization: Bearer <LMS_API_KEY>` header
+
+**Returns:**
+
+- JSON string with `status_code` and `body`
+
+**Security:**
+
+- 30-second timeout to prevent hanging
+- Graceful error handling for network issues
+
+---
+
+## Environment Variables
+
+The agent reads configuration from environment variables:
+
+| Variable | Purpose | Source |
+|----------|---------|--------|
+| `LLM_API_KEY` | LLM provider authentication | `.env.agent.secret` or env |
+| `LLM_API_BASE` | LLM API endpoint | `.env.agent.secret` or env |
+| `LLM_MODEL` | Model name | `.env.agent.secret` or env |
+| `LMS_API_KEY` | Backend API authentication | `.env.docker.secret` or env |
+| `AGENT_API_BASE_URL` | Backend API base URL | Environment (default: `http://localhost:42002`) |
+
+This design allows the autochecker to inject its own credentials during evaluation.
 
 ---
 
@@ -129,11 +175,19 @@ for result in tool_results:
 
 The system prompt instructs the LLM to:
 
-1. Use `list_files` to explore the wiki directory
-2. Use `read_file` to read relevant files
-3. Find specific sections that answer the question
-4. Cite sources using `wiki/filename.md#section-anchor` format
+1. Choose the right tool for each question type
+2. Complete research before providing final answers
+3. Use full file paths (e.g., `wiki/ssh.md`)
+4. Cite sources using `path/to/file.md#section-anchor` format
 5. Be efficient (max 10 tool calls)
+
+**Tool selection guide:**
+
+- Wiki documentation → `list_files` + `read_file`
+- System facts (framework, ports) → `read_file` on source code
+- Data queries (item counts, scores) → `query_api` with GET
+- API behavior → `query_api` to test endpoints
+- API errors → `read_file` to find bugs in source code
 
 ---
 
@@ -143,17 +197,26 @@ Tool schemas are defined in OpenAI-compatible format:
 
 ```python
 {
-    "name": "read_file",
-    "description": "Read a file from the project repository",
+    "name": "query_api",
+    "description": "Call the deployed backend API to query data or check system behavior",
     "parameters": {
         "type": "object",
         "properties": {
+            "method": {
+                "type": "string",
+                "description": "HTTP method: GET, POST, PUT, DELETE",
+                "enum": ["GET", "POST", "PUT", "DELETE"]
+            },
             "path": {
                 "type": "string",
-                "description": "Relative path from project root"
+                "description": "API endpoint path (e.g., '/items/')"
+            },
+            "body": {
+                "type": "string",
+                "description": "Optional JSON request body"
             }
         },
-        "required": ["path"]
+        "required": ["method", "path"]
     }
 }
 ```
@@ -195,18 +258,13 @@ This prevents:
 
 ```json
 {
-  "answer": "To resolve a merge conflict, edit the conflicting file to choose which changes to keep, then run `git add` and `git commit`.",
+  "answer": "There are 44 items in the database.",
   "source": "wiki/git-workflow.md#resolving-merge-conflicts",
   "tool_calls": [
     {
-      "tool": "list_files",
-      "args": {"path": "wiki"},
-      "result": "git-workflow.md\n..."
-    },
-    {
-      "tool": "read_file",
-      "args": {"path": "wiki/git-workflow.md"},
-      "result": "# Git Workflow\n\n## Resolving Merge Conflicts\n..."
+      "tool": "query_api",
+      "args": {"method": "GET", "path": "/items/"},
+      "result": "{\"status_code\": 200, \"body\": [...]}"
     }
   ]
 }
@@ -215,7 +273,7 @@ This prevents:
 ### Fields
 
 - `answer` (string): The LLM's answer to the question
-- `source` (string): Wiki file path with section anchor
+- `source` (string): Wiki/file path with section anchor (optional for API queries)
 - `tool_calls` (array): All tool calls made during the agentic loop
 
 ---
@@ -229,6 +287,7 @@ This prevents:
 | `is_safe_path()` | Validate path security |
 | `read_file()` | Read a file from the project |
 | `list_files()` | List directory contents |
+| `query_api()` | Call the backend API with authentication |
 | `get_tool_schemas()` | Return tool definitions for LLM |
 | `execute_tool()` | Execute a tool by name |
 | `call_llm_with_tools()` | Call LLM API with tool support |
@@ -237,7 +296,7 @@ This prevents:
 
 ### Dependencies
 
-- `httpx`: HTTP client for LLM API requests
+- `httpx`: HTTP client for LLM API and backend API requests
 - `pathlib`: Safe path manipulation
 - `json`: Tool argument parsing and output
 - `re`: Source citation extraction
@@ -247,33 +306,75 @@ This prevents:
 ## Usage
 
 ```bash
-# Ask a question about the wiki
+# Ask a wiki question
 uv run agent.py "How do you resolve a merge conflict?"
 
-# Example output
-{
-  "answer": "...",
-  "source": "wiki/git-workflow.md#resolving-merge-conflicts",
-  "tool_calls": [...]
-}
+# Ask a system question
+uv run agent.py "What Python web framework does the backend use?"
+
+# Ask a data query
+uv run agent.py "How many items are in the database?"
+
+# Run the benchmark
+uv run run_eval.py
 ```
 
 ---
 
 ## Testing
 
-Run the agent with various questions:
+### Regression Tests
+
+Run tests with:
 
 ```bash
-# Test read_file tool
-uv run agent.py "How do you resolve a merge conflict?"
-
-# Test list_files tool
-uv run agent.py "What files are in the wiki directory?"
-
-# Test multi-step reasoning
-uv run agent.py "What is the difference between Docker and docker-compose?"
+uv run pytest tests/test_agent.py -v
 ```
+
+Tests cover:
+
+1. Wiki documentation questions (`read_file` usage)
+2. Directory listing questions (`list_files` usage)
+3. Database queries (`query_api` usage)
+4. Source code questions (`read_file` usage)
+
+### Benchmark Results
+
+The agent is evaluated against 10 local questions plus hidden autochecker questions:
+
+- Wiki lookup (branch protection, SSH)
+- System facts (framework, status codes)
+- Data queries (item count, analytics)
+- Bug diagnosis (ZeroDivisionError, TypeError)
+- Reasoning (request lifecycle, ETL idempotency)
+
+---
+
+## Lessons Learned (Task 3)
+
+### Challenge 1: LLM Premature Answers
+
+**Problem:** The LLM would provide conversational answers before completing tool calls (e.g., "Let me read ssh.md" without actually reading it).
+
+**Solution:** Updated system prompt to emphasize "Always complete your research before providing the final answer. If you find a relevant file, READ IT first before answering."
+
+### Challenge 2: Path Confusion
+
+**Problem:** The LLM would try to read `ssh.md` instead of `wiki/ssh.md` after listing the wiki directory.
+
+**Solution:** Added explicit guidance in system prompt: "use full path like 'wiki/ssh.md'" and "use list_files to find files, then read_file with full path".
+
+### Challenge 3: Environment Variable Loading
+
+**Problem:** `LMS_API_KEY` wasn't available when the autochecker runs the agent.
+
+**Solution:** Added fallback loading from `.env.docker.secret` when the environment variable is not set, ensuring compatibility with both local development and autochecker evaluation.
+
+### Challenge 4: Source Extraction
+
+**Problem:** The LLM would mention sources like "github.md#protect-a-branch" but our regex only matched `wiki/...` patterns.
+
+**Solution:** Extended `extract_source()` to match standalone `.md` files and anchors without the `wiki/` prefix.
 
 ---
 
@@ -282,7 +383,7 @@ uv run agent.py "What is the difference between Docker and docker-compose?"
 1. **Max 10 tool calls** — Complex questions may need more
 2. **Source extraction** — Relies on LLM citing sources correctly
 3. **No caching** — Same file may be read multiple times
-4. **Wiki-only** — Tools only access the project wiki
+4. **LLM-dependent** — Performance varies by model capabilities
 
 ---
 
@@ -292,3 +393,4 @@ uv run agent.py "What is the difference between Docker and docker-compose?"
 2. **Add write tools** — Allow agent to modify files
 3. **Caching** — Cache file reads to reduce API calls
 4. **Better source extraction** — Ask LLM to return source separately
+5. **Few-shot examples** — Add example Q&A in system prompt

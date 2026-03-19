@@ -1,15 +1,15 @@
 #!/usr/bin/env python3
 """
-Agent CLI — Task 2: The Documentation Agent
+Agent CLI — Task 3: The System Agent
 
-A CLI agent that uses tools (read_file, list_files) to navigate the wiki
-and answer questions with proper source citations.
+A CLI agent that uses tools (read_file, list_files, query_api) to navigate
+the wiki, read source code, and query the deployed backend API.
 
 Usage:
-    uv run agent.py "How do you resolve a merge conflict?"
+    uv run agent.py "How many items are in the database?"
 
 Output (stdout):
-    {"answer": "...", "source": "wiki/git-workflow.md#...", "tool_calls": [...]}
+    {"answer": "...", "source": "...", "tool_calls": [...]}
 
 All debug/progress output goes to stderr.
 """
@@ -112,6 +112,74 @@ def list_files(path: str) -> str:
         return f"Error: Could not list directory '{path}': {e}"
 
 
+def query_api(method: str, path: str, body: str | None = None) -> str:
+    """
+    Call the deployed backend API.
+
+    Args:
+        method: HTTP method (GET, POST, PUT, DELETE)
+        path: API endpoint path (e.g., '/items/', '/analytics/completion-rate')
+        body: Optional JSON request body for POST/PUT requests
+
+    Returns:
+        JSON string with status_code and response body
+    """
+    # Read config from environment variables
+    api_base = os.environ.get("AGENT_API_BASE_URL", "http://localhost:42002")
+    api_key = os.environ.get("LMS_API_KEY")
+
+    # If LMS_API_KEY not in environment, try to load from .env.docker.secret
+    if not api_key:
+        env_vars = load_env_file(".env.docker.secret")
+        api_key = env_vars.get("LMS_API_KEY")
+
+    if not api_key:
+        return "Error: LMS_API_KEY not set in environment variables"
+
+    # Build URL
+    url = f"{api_base.rstrip('/')}{path}"
+
+    # Set headers
+    headers = {
+        "Authorization": f"Bearer {api_key}",
+        "Content-Type": "application/json",
+    }
+
+    print_debug(f"Querying API: {method} {url}")
+
+    try:
+        # Parse body if provided
+        json_body = None
+        if body:
+            try:
+                json_body = json.loads(body)
+            except json.JSONDecodeError:
+                return f"Error: Invalid JSON in body: {body}"
+
+        # Make request
+        response = httpx.request(
+            method=method,
+            url=url,
+            headers=headers,
+            json=json_body,
+            timeout=30,
+        )
+
+        # Build result
+        result = {
+            "status_code": response.status_code,
+            "body": response.json() if response.content else response.text,
+        }
+        return json.dumps(result)
+
+    except httpx.TimeoutException:
+        return f"Error: Request timed out after 30 seconds"
+    except httpx.ConnectError as e:
+        return f"Error: Could not connect to API at {url}: {e}"
+    except Exception as e:
+        return f"Error: {str(e)}"
+
+
 def get_tool_schemas() -> list[dict[str, Any]]:
     """
     Get the tool schemas for function calling.
@@ -148,6 +216,29 @@ def get_tool_schemas() -> list[dict[str, Any]]:
                 "required": ["path"],
             },
         },
+        {
+            "name": "query_api",
+            "description": "Call the deployed backend API to query data or check system behavior. Use GET to fetch data, POST to create, PUT to update, DELETE to remove.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "method": {
+                        "type": "string",
+                        "description": "HTTP method: GET (fetch data), POST (create), PUT (update), DELETE (remove)",
+                        "enum": ["GET", "POST", "PUT", "DELETE"],
+                    },
+                    "path": {
+                        "type": "string",
+                        "description": "API endpoint path starting with / (e.g., '/items/', '/analytics/completion-rate?lab=lab-01')",
+                    },
+                    "body": {
+                        "type": "string",
+                        "description": 'Optional JSON request body for POST/PUT (e.g., \'{"key": "value"}\')',
+                    },
+                },
+                "required": ["method", "path"],
+            },
+        },
     ]
 
 
@@ -168,6 +259,11 @@ def execute_tool(tool_name: str, args: dict[str, Any]) -> str:
     elif tool_name == "list_files":
         path = args.get("path", "")
         return list_files(path)
+    elif tool_name == "query_api":
+        method = args.get("method", "GET")
+        path = args.get("path", "")
+        body = args.get("body")
+        return query_api(method, path, body)
     else:
         return f"Error: Unknown tool '{tool_name}'"
 
@@ -306,20 +402,29 @@ def run_agentic_loop(question: str, config: dict[str, str]) -> dict[str, Any]:
     Returns:
         Dict with answer, source, and tool_calls
     """
-    # System prompt for Task 2 — instructs LLM to use tools and cite sources
+    # System prompt for Task 3 — instructs LLM on when to use each tool
     system_prompt = (
-        "You are a documentation assistant. You have access to two tools:\n"
+        "You are a documentation and system assistant with access to three tools:\n"
         "- list_files: List files in a directory\n"
-        "- read_file: Read the contents of a file\n\n"
-        "To answer questions:\n"
-        "1. If you need to find files, use list_files to explore directories\n"
-        "2. Use read_file to read the content of relevant files\n"
-        "3. Find the specific section that answers the question\n"
-        "4. Provide a concise answer based on what you read\n"
-        "5. Include the source citation (file path with section anchor)\n\n"
-        "Source citation format: wiki/filename.md#section-anchor\n"
+        "- read_file: Read the contents of a file (use full path like 'wiki/ssh.md')\n"
+        "- query_api: Call the deployed backend API (requires method and path)\n\n"
+        "To answer questions, choose the right tool:\n"
+        "1. For wiki documentation questions → use list_files to find files, then read_file with full path (e.g., 'wiki/ssh.md')\n"
+        "2. For system facts (framework, ports, status codes) → use read_file on source code\n"
+        "3. For data queries (item counts, scores, analytics) → use query_api with GET method\n"
+        "4. For API behavior questions → use query_api to test endpoints\n"
+        "5. If query_api returns an error, use read_file to find the bug in source code\n\n"
+        "IMPORTANT: Always complete your research before providing the final answer.\n"
+        "If you find a relevant file, READ IT first before answering.\n"
+        "Only provide the final answer when you have all the information you need.\n\n"
+        "When using query_api:\n"
+        "- Always specify method (GET, POST, PUT, DELETE) and path (e.g., '/items/')\n"
+        "- Use GET /items/ to list all items\n"
+        "- Use GET /analytics/completion-rate?lab=lab-01 for analytics\n\n"
+        "Source citation format: path/to/file.md#section-anchor\n"
         "The section anchor is the heading text lowercase with hyphens.\n"
         "Example: 'Resolving Merge Conflicts' becomes #resolving-merge-conflicts\n\n"
+        "For API queries, mention the endpoint path in your answer.\n"
         "Be efficient - go directly to relevant files. Maximum 10 tool calls."
     )
 
@@ -413,7 +518,10 @@ def extract_source(answer: str) -> str:
     """
     Extract source citation from the answer.
 
-    Looks for patterns like: wiki/filename.md#section-anchor
+    Looks for patterns like:
+    - wiki/filename.md#section-anchor
+    - wiki/filename.md
+    - filename.md#section-anchor (for files like github.md, agent.py, etc.)
 
     Args:
         answer: The LLM's answer text
@@ -423,7 +531,7 @@ def extract_source(answer: str) -> str:
     """
     import re
 
-    # Look for wiki/...md#... pattern
+    # Look for wiki/...md#... pattern (full path with anchor)
     pattern = r"wiki/[\w\-/]+\.md#[\w\-]+"
     match = re.search(pattern, answer)
 
@@ -432,6 +540,20 @@ def extract_source(answer: str) -> str:
 
     # Look for wiki/...md pattern without anchor
     pattern = r"wiki/[\w\-/]+\.md"
+    match = re.search(pattern, answer)
+
+    if match:
+        return match.group(0)
+
+    # Look for standalone .md#... pattern (e.g., github.md#protect-a-branch)
+    pattern = r"\b[\w\-]+\.md#[\w\-]+"
+    match = re.search(pattern, answer)
+
+    if match:
+        return match.group(0)
+
+    # Look for standalone .md file (e.g., github.md, agent.py)
+    pattern = r"\b[\w\-]+\.md\b"
     match = re.search(pattern, answer)
 
     if match:
